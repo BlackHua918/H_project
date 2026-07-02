@@ -18,6 +18,7 @@ from ultralytics.nn.modules import (
     C3,
     C3TR,
     ELAN1,
+    EMA,
     OBB,
     PSA,
     SPP,
@@ -28,6 +29,7 @@ from ultralytics.nn.modules import (
     Bottleneck,
     BottleneckCSP,
     C2f,
+    C2f_DCN,
     C2fAttn,
     C2fCIB,
     C2fPSA,
@@ -981,6 +983,7 @@ def parse_model(d, ch, verbose=True):  # model_dict, input_channels(3)
             C1,
             C2,
             C2f,
+            C2f_DCN,
             C3k2,
             RepNCSPELAN4,
             ELAN1,
@@ -998,6 +1001,7 @@ def parse_model(d, ch, verbose=True):  # model_dict, input_channels(3)
             PSA,
             SCDown,
             C2fCIB,
+            EMA,
         }:
             c1, c2 = ch[f], args[0]
             if c2 != nc:  # if c2 not equal to number of classes (i.e. for Classify() output)
@@ -1014,6 +1018,7 @@ def parse_model(d, ch, verbose=True):  # model_dict, input_channels(3)
                 C1,
                 C2,
                 C2f,
+                C2f_DCN,
                 C3k2,
                 C2fAttn,
                 C3,

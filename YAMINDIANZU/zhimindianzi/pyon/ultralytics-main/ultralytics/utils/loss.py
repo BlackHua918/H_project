@@ -1,5 +1,7 @@
 # Ultralytics YOLO 🚀, AGPL-3.0 license
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -11,6 +13,69 @@ from ultralytics.utils.torch_utils import autocast
 
 from .metrics import bbox_iou, probiou
 from .tal import bbox2dist
+
+
+class WIoUScale:
+    """Running-stat helper for Wise-IoU v3 dynamic focusing."""
+
+    iou_mean = 1.0
+    momentum = 1 - 0.5 ** (1 / 7000)
+
+    @classmethod
+    def update(cls, iou_loss):
+        """Update running IoU-loss mean for WIoU v3."""
+        cls.iou_mean = (1 - cls.momentum) * cls.iou_mean + cls.momentum * iou_loss.detach().mean().item()
+
+    @classmethod
+    def scale(cls, iou_loss, gamma=1.9, delta=3.0, eps=1e-7):
+        """Return the WIoU v3 non-monotonic focusing coefficient."""
+        cls.update(iou_loss)
+        beta = (iou_loss.detach() / max(cls.iou_mean, eps)).clamp(min=eps)
+        alpha = delta * torch.pow(iou_loss.new_tensor(gamma), beta - delta)
+        return beta / (alpha + eps)
+
+
+def bbox_loss(pred_bboxes, target_bboxes, iou_type="ciou", wiou_gamma=1.9, wiou_delta=3.0, eps=1e-7):
+    """Compute IoU-family regression loss for axis-aligned xyxy boxes."""
+    b1_x1, b1_y1, b1_x2, b1_y2 = pred_bboxes.chunk(4, -1)
+    b2_x1, b2_y1, b2_x2, b2_y2 = target_bboxes.chunk(4, -1)
+
+    w1, h1 = b1_x2 - b1_x1, b1_y2 - b1_y1 + eps
+    w2, h2 = b2_x2 - b2_x1, b2_y2 - b2_y1 + eps
+
+    inter = (b1_x2.minimum(b2_x2) - b1_x1.maximum(b2_x1)).clamp_(0) * (
+        b1_y2.minimum(b2_y2) - b1_y1.maximum(b2_y1)
+    ).clamp_(0)
+    union = w1 * h1 + w2 * h2 - inter + eps
+    iou = inter / union
+    iou_type = iou_type.lower()
+
+    if iou_type == "iou":
+        return 1.0 - iou
+
+    cw = b1_x2.maximum(b2_x2) - b1_x1.minimum(b2_x1)
+    ch = b1_y2.maximum(b2_y2) - b1_y1.minimum(b2_y1)
+    c2 = cw.pow(2) + ch.pow(2) + eps
+    rho2 = ((b2_x1 + b2_x2 - b1_x1 - b1_x2).pow(2) + (b2_y1 + b2_y2 - b1_y1 - b1_y2).pow(2)) / 4
+
+    if iou_type == "ciou":
+        v = (4 / math.pi**2) * ((w2 / h2).atan() - (w1 / h1).atan()).pow(2)
+        with torch.no_grad():
+            alpha = v / (v - iou + (1 + eps))
+        return 1.0 - (iou - (rho2 / c2 + v * alpha))
+
+    if iou_type == "wiou":
+        iou_loss = 1.0 - iou
+        dist_weight = torch.exp(rho2 / c2)
+        focus = WIoUScale.scale(iou_loss, gamma=wiou_gamma, delta=wiou_delta, eps=eps)
+        return focus * dist_weight * iou_loss
+
+    if iou_type == "mpdiou":
+        d1 = (b2_x1 - b1_x1).pow(2) + (b2_y1 - b1_y1).pow(2)
+        d2 = (b2_x2 - b1_x2).pow(2) + (b2_y2 - b1_y2).pow(2)
+        return 1.0 - (iou - (d1 + d2) / c2)
+
+    raise ValueError(f"Unsupported iou_type='{iou_type}'. Expected one of: iou, ciou, wiou, mpdiou.")
 
 
 class VarifocalLoss(nn.Module):
@@ -91,16 +156,25 @@ class DFLoss(nn.Module):
 class BboxLoss(nn.Module):
     """Criterion class for computing training losses during training."""
 
-    def __init__(self, reg_max=16):
+    def __init__(self, reg_max=16, iou_type="ciou", wiou_gamma=1.9, wiou_delta=3.0):
         """Initialize the BboxLoss module with regularization maximum and DFL settings."""
         super().__init__()
         self.dfl_loss = DFLoss(reg_max) if reg_max > 1 else None
+        self.iou_type = iou_type.lower()
+        self.wiou_gamma = wiou_gamma
+        self.wiou_delta = wiou_delta
 
     def forward(self, pred_dist, pred_bboxes, anchor_points, target_bboxes, target_scores, target_scores_sum, fg_mask):
         """IoU loss."""
         weight = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
-        iou = bbox_iou(pred_bboxes[fg_mask], target_bboxes[fg_mask], xywh=False, CIoU=True)
-        loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+        loss_box = bbox_loss(
+            pred_bboxes[fg_mask],
+            target_bboxes[fg_mask],
+            iou_type=self.iou_type,
+            wiou_gamma=self.wiou_gamma,
+            wiou_delta=self.wiou_delta,
+        )
+        loss_iou = (loss_box * weight).sum() / target_scores_sum
 
         # DFL loss
         if self.dfl_loss:
@@ -174,7 +248,12 @@ class v8DetectionLoss:
         self.use_dfl = m.reg_max > 1
 
         self.assigner = TaskAlignedAssigner(topk=tal_topk, num_classes=self.nc, alpha=0.5, beta=6.0)
-        self.bbox_loss = BboxLoss(m.reg_max).to(device)
+        self.bbox_loss = BboxLoss(
+            m.reg_max,
+            iou_type=getattr(h, "iou_type", "ciou"),
+            wiou_gamma=getattr(h, "wiou_gamma", 1.9),
+            wiou_delta=getattr(h, "wiou_delta", 3.0),
+        ).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
 
     def preprocess(self, targets, batch_size, scale_tensor):

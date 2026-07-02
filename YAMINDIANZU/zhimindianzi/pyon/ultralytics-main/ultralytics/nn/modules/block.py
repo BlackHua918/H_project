@@ -10,6 +10,11 @@ from ultralytics.utils.torch_utils import fuse_conv_and_bn
 from .conv import Conv, DWConv, GhostConv, LightConv, RepConv, autopad
 from .transformer import TransformerBlock
 
+try:
+    from torchvision.ops import DeformConv2d
+except (ImportError, RuntimeError):
+    DeformConv2d = None
+
 __all__ = (
     "DFL",
     "HGBlock",
@@ -46,9 +51,11 @@ __all__ = (
     "RepVGGDW",
     "CIB",
     "C2fCIB",
+    "C2f_DCN",
     "Attention",
     "PSA",
     "SCDown",
+    "EMA",
 )
 
 
@@ -92,6 +99,50 @@ class Proto(nn.Module):
     def forward(self, x):
         """Performs a forward pass through layers using an upsampled input image."""
         return self.cv3(self.cv2(self.upsample(self.cv1(x))))
+
+
+class EMA(nn.Module):
+    """Efficient Multi-Scale Attention with cross-spatial interaction."""
+
+    def __init__(self, c1, c2=None, factor=8):
+        """Initialize EMA using channel grouping to keep the module lightweight."""
+        super().__init__()
+        channels = c1
+        if c2 is not None and c2 != c1:
+            raise ValueError(f"EMA expects equal in/out channels, but got c1={c1}, c2={c2}.")
+
+        groups = min(factor, channels)
+        while groups > 1 and channels % groups != 0:
+            groups -= 1
+        self.groups = max(groups, 1)
+        group_channels = channels // self.groups
+
+        self.softmax = nn.Softmax(-1)
+        self.agp = nn.AdaptiveAvgPool2d((1, 1))
+        self.gn = nn.GroupNorm(group_channels, group_channels)
+        self.conv1x1 = nn.Conv2d(group_channels, group_channels, kernel_size=1, stride=1, padding=0)
+        self.conv3x3 = nn.Conv2d(group_channels, group_channels, kernel_size=3, stride=1, padding=1)
+
+    def forward(self, x):
+        """Reweight grouped features with horizontal, vertical, and local-context cues."""
+        b, c, h, w = x.shape
+        group_x = x.reshape(b * self.groups, -1, h, w)
+
+        x_h = group_x.mean(dim=3, keepdim=True)
+        x_w = group_x.mean(dim=2, keepdim=True).permute(0, 1, 3, 2)
+        hw = self.conv1x1(torch.cat((x_h, x_w), dim=2))
+        x_h, x_w = torch.split(hw, [h, w], dim=2)
+
+        x1 = self.gn(group_x * x_h.sigmoid() * x_w.permute(0, 1, 3, 2).sigmoid())
+        x2 = self.conv3x3(group_x)
+
+        x11 = self.softmax(self.agp(x1).reshape(b * self.groups, -1, 1).permute(0, 2, 1))
+        x12 = x2.reshape(b * self.groups, -1, h * w)
+        x21 = self.softmax(self.agp(x2).reshape(b * self.groups, -1, 1).permute(0, 2, 1))
+        x22 = x1.reshape(b * self.groups, -1, h * w)
+        weights = (torch.matmul(x11, x12) + torch.matmul(x21, x22)).reshape(b * self.groups, 1, h, w)
+
+        return (group_x * weights.sigmoid()).reshape(b, c, h, w)
 
 
 class HGStem(nn.Module):
@@ -242,6 +293,76 @@ class C2f(nn.Module):
         """Forward pass using split() instead of chunk()."""
         y = self.cv1(x).split((self.c, self.c), 1)
         y = [y[0], y[1]]
+        y.extend(m(y[-1]) for m in self.m)
+        return self.cv2(torch.cat(y, 1))
+
+
+class DeformConv(nn.Module):
+    """Deformable convolution block with YOLO-style BN and activation."""
+
+    default_act = nn.SiLU()
+
+    def __init__(self, c1, c2, k=3, s=1, p=None, g=1, d=1, act=True, deform_groups=1):
+        """Initialize deformable conv if torchvision provides the operator, otherwise fall back to Conv2d."""
+        super().__init__()
+        padding = autopad(k, p, d)
+        kh, kw = (k, k) if isinstance(k, int) else k
+        self.offset = nn.Conv2d(c1, 2 * deform_groups * kh * kw, k, s, padding, dilation=d)
+        if DeformConv2d is not None:
+            self.conv = DeformConv2d(c1, c2, k, s, padding, dilation=d, groups=g, bias=False)
+        else:
+            self.conv = nn.Conv2d(c1, c2, k, s, padding, groups=g, dilation=d, bias=False)
+        self.bn = nn.BatchNorm2d(c2)
+        self.act = self.default_act if act is True else act if isinstance(act, nn.Module) else nn.Identity()
+        nn.init.constant_(self.offset.weight, 0.0)
+        nn.init.constant_(self.offset.bias, 0.0)
+
+    def forward(self, x):
+        """Apply deformable convolution with learned offsets."""
+        if DeformConv2d is not None:
+            x = self.conv(x, self.offset(x))
+        else:
+            x = self.conv(x)
+        return self.act(self.bn(x))
+
+
+class Bottleneck_DCN(nn.Module):
+    """Bottleneck block using deformable convolution to model irregular defect contours."""
+
+    def __init__(self, c1, c2, shortcut=True, g=1, k=((3, 3), (3, 3)), e=0.5):
+        """Initialize a bottleneck that keeps the first conv standard and the second conv deformable."""
+        super().__init__()
+        c_ = int(c2 * e)
+        self.cv1 = Conv(c1, c_, k[0], 1)
+        self.cv2 = DeformConv(c_, c2, k[1], 1, g=g)
+        self.add = shortcut and c1 == c2
+
+    def forward(self, x):
+        """Forward pass through the deformable bottleneck."""
+        y = self.cv2(self.cv1(x))
+        return x + y if self.add else y
+
+
+class C2f_DCN(nn.Module):
+    """C2f block that replaces the internal bottlenecks with deformable variants."""
+
+    def __init__(self, c1, c2, n=1, shortcut=False, g=1, e=0.5):
+        """Initialize a C2f block tailored for irregular-shape feature fusion."""
+        super().__init__()
+        self.c = int(c2 * e)
+        self.cv1 = Conv(c1, 2 * self.c, 1, 1)
+        self.cv2 = Conv((2 + n) * self.c, c2, 1)
+        self.m = nn.ModuleList(Bottleneck_DCN(self.c, self.c, shortcut, g, k=((3, 3), (3, 3)), e=1.0) for _ in range(n))
+
+    def forward(self, x):
+        """Forward pass through C2f_DCN."""
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in self.m)
+        return self.cv2(torch.cat(y, 1))
+
+    def forward_split(self, x):
+        """Forward pass using split() instead of chunk()."""
+        y = list(self.cv1(x).split((self.c, self.c), 1))
         y.extend(m(y[-1]) for m in self.m)
         return self.cv2(torch.cat(y, 1))
 
